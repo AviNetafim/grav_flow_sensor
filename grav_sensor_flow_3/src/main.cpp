@@ -15,6 +15,7 @@
 #include "ads1231.h"
 #include "NcsiResponder.h"
 #include "NetServer.h"
+#include "StatusLed.h"
 
 static const char *TAG = "MAIN";
 
@@ -35,6 +36,9 @@ static constexpr uint32_t CLIENT_CLOSE_TIMEOUT_MS = 2000;                   // m
 static constexpr gpio_num_t VOLUME_LOW_GPIO = GPIO_NUM_20;
 static constexpr gpio_num_t VOLUME_HIGH_GPIO = GPIO_NUM_19;
 static constexpr uint32_t VOLUME_GPIO_SAMPLE_PERIOD_MS = 25;                // 25 ms sample period for volume test task
+
+static constexpr gpio_num_t STATUS_LED_GPIO = GPIO_NUM_8;                   // board RGB LED
+static constexpr uint8_t TEST_LED_GREEN = 16;                               // dimmed green while a test runs, 255 = full
 
 enum class TestMode : uint16_t {
     weight2time = 0,
@@ -75,13 +79,22 @@ struct VolumeTestData {
 
 static ADS1231 adc(GPIO_NUM_17, GPIO_NUM_16, GPIO_NUM_18);
 static portMUX_TYPE adc_spinlock = portMUX_INITIALIZER_UNLOCKED;
-static SemaphoreHandle_t test_mutex;                                        // protects test_running and the stat values
+static StatusLed status_led(STATUS_LED_GPIO);
+static SemaphoreHandle_t test_mutex;                                        // protects test_running, the LED and the stat values
 static TaskHandle_t weight_test_task_handle;
 static TaskHandle_t volume_test_task_handle;
 static bool test_running = false;                                           // one test at a time, weight or volume
 // While test_running the weight task writes samples without the mutex, nothing reads them until it clears.
 static WeightTestData weight_test_data = {TestState::pending, TestMode::weight2time, 0, 0, 1, 0, 0, 0, 0, {}};
 static VolumeTestData volume_test_data = {TestState::pending, 0, 0, 0, 0};
+
+static void set_test_running(bool running) {                                // call with test_mutex taken
+    test_running = running;
+    const esp_err_t err = status_led.set(0, running ? TEST_LED_GREEN : 0, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Status LED not set: %s", esp_err_to_name(err));
+    }
+}
 
 static uint16_t to_register(int64_t value) {                                // signed int16 in two's complement
     return static_cast<uint16_t>(static_cast<int16_t>(std::clamp<int64_t>(value, INT16_MIN, INT16_MAX)));
@@ -254,7 +267,7 @@ static void weight_test_task(void *arg) {
         weight_test_data.stat_1 = result.stat_1;
         weight_test_data.stat_2 = result.stat_2;
         weight_test_data.test_state = result.state;
-        test_running = false;
+        set_test_running(false);
         xSemaphoreGive(test_mutex);
     }
 }
@@ -263,7 +276,7 @@ static void stop_volume_test(TestState state, uint16_t time2fill_ds) {      // s
     xSemaphoreTake(test_mutex, portMAX_DELAY);
     volume_test_data.test_state = state;
     volume_test_data.time2fill_ds = time2fill_ds;
-    test_running = false;
+    set_test_running(false);
     xSemaphoreGive(test_mutex);
 }
 
@@ -385,7 +398,7 @@ static uint8_t start_test(const regs_action &areg_act) {                    // r
             volume_test_data.timeout_low_s = areg_act.config[0];
             volume_test_data.timeout_high_s = areg_act.config[1];
             volume_test_data.stable_time_ms = areg_act.config[3];
-            test_running = true;
+            set_test_running(true);
             xTaskNotifyGive(volume_test_task_handle);
             return 0;
         default:
@@ -400,7 +413,7 @@ static uint8_t start_test(const regs_action &areg_act) {                    // r
     weight_test_data.stat_1 = 0;
     weight_test_data.stat_2 = 0;
     weight_test_data.sample_count = 0;
-    test_running = true;
+    set_test_running(true);
     xTaskNotifyGive(weight_test_task_handle);
     return 0;
 }
@@ -461,6 +474,11 @@ extern "C" void app_main(void)
 
     test_mutex = xSemaphoreCreateMutex();
     configASSERT(test_mutex != nullptr);
+
+    const esp_err_t led_err = status_led.begin();                           // LED off, test runs still work without it
+    if (led_err != ESP_OK) {
+        ESP_LOGE(TAG, "Status LED init failed: %s", esp_err_to_name(led_err));
+    }
 
     gpio_config_t volume_input_config = {};
     volume_input_config.pin_bit_mask = (1ULL << VOLUME_LOW_GPIO) | (1ULL << VOLUME_HIGH_GPIO);
