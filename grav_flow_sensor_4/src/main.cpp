@@ -24,8 +24,14 @@ static constexpr size_t CALIBRATE_SAMPLES = 25;
 static constexpr uint16_t WEIGHT2TIME_MIN_SAMPLES = 10;
 static constexpr int64_t CAL_MUL = 100;
 static constexpr size_t SAMPLES_PER_S = 10;                                 // inc_timeout in s to samples
-static constexpr size_t FLOW_SENSE_SAMPLES = 10;                            // flow is sensed over this many samples (1 s)
-static constexpr int32_t FLOW_SENSE_10MG = 50;                              // weight increment that means flow started (0.5 g)
+// Flow sense, see run_weight2inc. Flow range 55-2222 mg/s, rest noise approx 8 mg standard deviation.
+static constexpr size_t FLOW_MEDIAN_SAMPLES = 5;                            // median filter, removes spikes up to 0.2 s
+static constexpr size_t FLOW_SENSE_SAMPLES = 10;                            // baseline window and rise period (1 s)
+static constexpr int32_t FLOW_SENSE_10MG = 4;                               // rise above baseline that may be flow (> 40 mg)
+static constexpr size_t FLOW_CONFIRM_SAMPLES = 10;                          // rise must hold this long (1 s), rejects bumps
+static constexpr int32_t FLOW_GROWTH_10MG = 4;                              // and keep growing by this much, rejects steps
+static constexpr int32_t TRACK_STEP_10MG = 25;                              // weight change per sample flow can make (> 2222 mg/s)
+static constexpr int32_t TRACK_NOISE_10MG = 10;                             // plus noise, larger change is a disturbance
 
 static constexpr int64_t ADC_NOT_READY_TIMEOUT_US = 2000000;                // abort test if no conversion completes for 2 s
 
@@ -175,13 +181,42 @@ static WeightResult run_average(AdcReader &reader, TestMode mode, size_t loops, 
     return {TestState::done, to_register(average), static_cast<uint16_t>(loops)};
 }
 
+static int32_t median_at(const int32_t *samples, size_t k) {                // median of samples k-4 .. k
+    int32_t window[FLOW_MEDIAN_SAMPLES];
+    std::copy(samples + k + 1 - FLOW_MEDIAN_SAMPLES, samples + k + 1, window);
+    std::nth_element(window, window + FLOW_MEDIAN_SAMPLES / 2, window + FLOW_MEDIAN_SAMPLES);
+    return window[FLOW_MEDIAN_SAMPLES / 2];
+}
+
+static int32_t tracked[WEIGHT_TEST_MAX_SAMPLES];                           // samples with disturbances removed
+
 // Sense flow, then read weight until target increment from the tare at flow start, or timeout.
-// Timeout also covers the flow sense stage. stat_1: last weight, stat_2: samples from flow start to stop.
+// Timeout also covers the flow sense stage. stat_1: last tracked weight, stat_2: samples from flow start to stop.
+//
+// Tracked weight: flow adds at most 22 x 10 mg per sample (2222 mg/s), so a sample that differs from the last
+// accepted one by more than TRACK_NOISE_10MG + TRACK_STEP_10MG per sample since then is a disturbance (vessel
+// tapped or pressed) and the last accepted weight is kept. Flow sense and stop use tracked weight, samples
+// keeps the raw weight for the client.
+//
+// Flow sense works on median filtered tracked weight f, so spikes up to 0.2 s are ignored:
+// 1. Rise: f is more than FLOW_SENSE_10MG above the baseline, the highest f of the window before the
+//    last second (samples i-19 .. i-10). Recovery from a dip only gets back to the baseline, so it is no rise.
+// 2. Confirm: the rise holds for FLOW_CONFIRM_SAMPLES and f grows by FLOW_GROWTH_10MG since the rise
+//    started. A bump shorter than 1 s ends before that, a longer bump or a step does not keep growing.
+// Flow start is dated back to the first rise sample less the filter delay, its baseline (weight before
+// the rise) is the tare.
 static WeightResult run_weight2inc(AdcReader &reader, uint16_t target, size_t max_samples, int16_t cal_div, int16_t cal_offset) {
     int32_t *samples = weight_test_data.samples;
+    constexpr size_t first_sense_sample = FLOW_MEDIAN_SAMPLES - 1 + 2 * FLOW_SENSE_SAMPLES - 1;
     bool sense_flow = false;
     int32_t tare = 0;
     uint16_t cnt2inc = 0;
+    size_t rise_samples = 0;                                                // consecutive samples above baseline
+    size_t rise_start = 0;
+    int32_t rise_baseline = 0;
+    int32_t rise_filtered = 0;                                              // f at rise start
+    int32_t accepted = 0;                                                   // last sample accepted as weight
+    int32_t since_accepted = 0;                                             // samples since then
     for (size_t i = 0;; i++) {
         int32_t raw;
         const esp_err_t err = reader.next(raw);
@@ -192,21 +227,47 @@ static WeightResult run_weight2inc(AdcReader &reader, uint16_t target, size_t ma
         samples[i] = to_10mg(raw, cal_div, cal_offset);
         weight_test_data.sample_count = i + 1;
 
+        since_accepted++;
+        if (i == 0 || std::abs(samples[i] - accepted) <= TRACK_NOISE_10MG + TRACK_STEP_10MG * since_accepted) {
+            accepted = samples[i];
+            since_accepted = 0;
+        }
+        tracked[i] = accepted;
+
         if (!sense_flow) {
-            if (i >= FLOW_SENSE_SAMPLES && samples[i] - samples[i - FLOW_SENSE_SAMPLES] > FLOW_SENSE_10MG) {
-                tare = samples[i];
-                cnt2inc = 0;
-                sense_flow = true;
-                ESP_LOGI(TAG, "Flow sensed: sample %u, tare=%ld", static_cast<unsigned>(i), static_cast<long>(tare));
+            if (i >= first_sense_sample) {                                  // enough samples for filter and baseline
+                const int32_t filtered = median_at(tracked, i);
+                int32_t baseline = INT32_MIN;
+                for (size_t k = i + 1 - 2 * FLOW_SENSE_SAMPLES; k <= i - FLOW_SENSE_SAMPLES; k++) {
+                    baseline = std::max(baseline, median_at(tracked, k));
+                }
+                if (filtered - baseline > FLOW_SENSE_10MG) {
+                    if (rise_samples == 0) {
+                        rise_start = i;
+                        rise_baseline = baseline;
+                        rise_filtered = filtered;
+                    }
+                    rise_samples++;
+                    if (rise_samples >= FLOW_CONFIRM_SAMPLES && filtered - rise_filtered >= FLOW_GROWTH_10MG) {
+                        sense_flow = true;
+                        tare = rise_baseline;
+                        // median filter delays a rise by half its length, flow started that much earlier
+                        cnt2inc = static_cast<uint16_t>(i - rise_start + FLOW_MEDIAN_SAMPLES / 2);
+                        ESP_LOGI(TAG, "Flow sensed: sample %u, confirmed at %u, tare=%ld",
+                                 static_cast<unsigned>(rise_start), static_cast<unsigned>(i), static_cast<long>(tare));
+                    }
+                } else {
+                    rise_samples = 0;
+                }
             }
         } else {
             cnt2inc++;
-            if (samples[i] > target + tare) {
-                return {TestState::done, to_register(samples[i]), cnt2inc};
-            }
+        }
+        if (sense_flow && tracked[i] > target + tare) {                     // also on the confirming sample
+            return {TestState::done, to_register(tracked[i]), cnt2inc};
         }
         if (i + 1 >= max_samples) {
-            return {TestState::timeout, to_register(samples[i]), cnt2inc};
+            return {TestState::timeout, to_register(tracked[i]), cnt2inc};
         }
     }
 }

@@ -1,9 +1,11 @@
 #include "StatusLed.h"
+#include "esp_rom_sys.h"
 
 static constexpr uint32_t RMT_RESOLUTION_HZ = 10000000;                 // 0.1 us per RMT tick
 static constexpr uint16_t BIT_SHORT_TICKS = 3;                          // WS2812 0.3 us
 static constexpr uint16_t BIT_LONG_TICKS = 9;                           // WS2812 0.9 us
 static constexpr int SEND_TIMEOUT_MS = 100;
+static constexpr uint32_t RESET_LOW_US = 300;                          // WS2812 reset > 50 us, newer parts > 280 us
 
 esp_err_t StatusLed::begin() {
     rmt_tx_channel_config_t channel_config = {};
@@ -27,6 +29,14 @@ esp_err_t StatusLed::begin() {
     err = rmt_enable(_channel);
     if (err != ESP_OK)
         return err;
+    // GPIO8 is a strapping pin and is high from reset until the RMT channel drives it low. Without
+    // a WS2812 reset (low > 50 us) the LED reads that long high as a 1 bit, the off frame shifts by
+    // one bit and green MSB is set: full green until the next write. Wait for reset, send off twice.
+    esp_rom_delay_us(RESET_LOW_US);
+    err = set(0, 0, 0);
+    if (err != ESP_OK)
+        return err;
+    esp_rom_delay_us(RESET_LOW_US);
     return set(0, 0, 0);
 }
 
