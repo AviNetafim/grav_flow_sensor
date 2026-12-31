@@ -50,7 +50,7 @@ TEST_ADDRESS = 2
 VOL_STAT_ADDRESS = 3
 VOL_STAT_SIZE = 2
 WEIGHT_STAT_ADDRESS = 4
-WEIGHT_STAT_SIZE = 4                        # [test_state, value, count, samples available to read]
+WEIGHT_STAT_SIZE = 6                        # [test_state, value, count, samples available to read, dt_ms low, dt_ms high]
 SAMPLES_ADDRESS = 5
 SAMPLES_POINTER_ADDRESS = 6
 CONFIG_ADDRESS = 7
@@ -382,6 +382,12 @@ def cmd_w2g(args, config, server):
         return 1
     print(f"Result: {state_name(stat[0])}")
     print(f"Samples from flow start to stop = {stat[2]}")
+    dt_ms = stat[4] + (stat[5] << 16)                           # flow start (tare) to stop
+    if stat[0] == 1 and dt_ms > 0:
+        print(f"dt = {dt_ms / 1000:.3f} s")
+        print(f"Flow = target / dt = {increment * 10 * 1000 / dt_ms:.1f} mg/s = {increment * 36000 / dt_ms:.1f} g/h")
+    elif dt_ms > 0:
+        print(f"dt = {dt_ms / 1000:.3f} s from flow start to timeout, target not reached")
     return 0 if stat[0] == 1 else 1
 
 
@@ -408,7 +414,7 @@ def cmd_get(args, config, server):
         return connection.read_words(SAMPLES_ADDRESS, REG_SAMPLES)
 
     try:
-        state, _, _, count = server.run(lambda connection: connection.read_words(WEIGHT_STAT_ADDRESS, WEIGHT_STAT_SIZE))
+        state, _, _, count, _, _ = server.run(lambda connection: connection.read_words(WEIGHT_STAT_ADDRESS, WEIGHT_STAT_SIZE))
         if state == STATE_PENDING:                              # existing file is kept in these two cases
             print("No completed weight test, samples are read after it completes")
             return 1

@@ -55,7 +55,7 @@ struct regs_action {
     uint16_t target[1] = {0x02};                                        // in 10mg units for weight2inc and loop count for weight2time
     uint16_t test[1] = {0x03};                                          // start test (mode dependent)
     uint16_t vol_stat[2] = {0x04,0x05};                                 // [test_state, time2fill_ds]
-    uint16_t weight_stat[4] = {0x06,0x07,0x08,0};                       // [test_state, raw_weight, sample_counts, samples available to read]
+    uint16_t weight_stat[6] = {0x06,0x07,0x08,0,0,0};                   // [test_state, raw_weight, sample_counts, samples available to read, dt_ms low, dt_ms high]
     uint16_t samples[REG_SAMPLES] = {0};                                // weight samples buffer
     uint16_t pointer[1] = {0x09};                                       // pointer to samlpes buffer
     // int16 words: vol_timeout_low [0], vol_timeout_high [1], inc_timeout [2], stable_time [3],
@@ -97,7 +97,7 @@ class SerialServer{
             {1,&_reg_act.target[0]},
             {1,&_reg_act.test[0]},
             {2,&_reg_act.vol_stat[0]},
-            {4,&_reg_act.weight_stat[0]},
+            {6,&_reg_act.weight_stat[0]},
             {REG_SAMPLES,&_reg_act.samples[0]},
             {1,&_reg_act.pointer[0]},
             {10,&_reg_act.config[0]}

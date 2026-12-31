@@ -88,7 +88,7 @@ Weights are in 10 mg units: 1250 is 12.5 g.
 | --- | --- |
 | `python flow_client.py cal <test_weight>` | Averages 25 raw ADC readings with `test_weight` on the scale. Prints the raw weight and appends `test_weight,raw_weight` to the calibration file. |
 | `python flow_client.py w2t [samples_count]` | Weight to time: averages `samples_count` (10-5000) readings, one about every 0.1 s. Prints the average weight and the loop counter. |
-| `python flow_client.py w2g [weight_increment]` | Weight to increment (500-4000): waits for flow, then reads until the weight rises by `weight_increment` above the weight before the flow, or `weight_timeout` ends. Taps on the vessel are ignored, see [w2g flow detection](#w2g-flow-detection). Prints the result and the samples counted from flow start (fill time in 0.1 s). |
+| `python flow_client.py w2g [weight_increment]` | Weight to increment (500-4000): waits for flow, then reads until the weight rises by `weight_increment` above the weight before the flow, or `weight_timeout` ends. Taps on the vessel are ignored, see [w2g flow detection](#w2g-flow-detection). Prints the result, the samples counted from flow start, dt (time from flow start to the stop, timed by the board) and the flow, `weight_increment` / dt, in mg/s and g/h. |
 | `python flow_client.py vol` | Volume test: waits for the low sensor, then for the high sensor. Prints the result and the fill time in 0.1 s units. |
 | `python flow_client.py get` | Saves the samples of the last `w2t` or `w2g` to the samples file, one weight in 10 mg per line. Not available after `cal`. |
 
@@ -121,6 +121,11 @@ the load cell noise at rest is about 8 mg (standard deviation). `run_weight2inc`
    dated back to the first rise sample less the filter delay, so the confirmation does
    not change the stop weight or the reported fill time.
 6. **Stop.** The test is done when the tracked weight is above tare + `weight_increment`.
+7. **dt.** The time from the flow start sample (step 5) to the stop sample, from the
+   board's clock at each conversion, in ms. It covers the same samples as `stat_2`, so it
+   is about `stat_2` x 100 ms, but it stays right if the ADC rate is not exactly 10
+   samples per second. Flow = `weight_increment` / dt. On a timeout dt runs to the last
+   sample, and it is 0 if no flow was sensed.
 
 Limits:
 
@@ -177,7 +182,7 @@ twice.
 | 1 | target: increment in 10 mg, or sample count | 1 |
 | 2 | test: write 1 to start | 1 |
 | 3 | vol_stat: state, fill time in 0.1 s | 2 |
-| 4 | weight_stat: state, value, count, samples available | 4 |
+| 4 | weight_stat: state, value, count, samples available, dt in ms (low word, high word) | 6 |
 | 5 | samples: 32 signed weights in 10 mg | 32 |
 | 6 | pointer: write an index to copy 32 samples from it into register 5 | 1 |
 | 7 | config: low, high and weight timeouts, stable time, cal_div, cal_offset, 2 reserved, 2 unused | 10 |

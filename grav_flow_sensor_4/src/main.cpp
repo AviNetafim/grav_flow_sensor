@@ -72,6 +72,7 @@ struct WeightTestData {
     int16_t cal_offset;
     uint16_t stat_1;                                                        // weight_stat[1]
     uint16_t stat_2;                                                        // weight_stat[2]
+    uint32_t dt_ms;                                                         // weight_stat[4] low, [5] high word
     size_t sample_count;
     int32_t samples[WEIGHT_TEST_MAX_SAMPLES];                               // raw for calibrate, 10 mg units otherwise
 };
@@ -92,7 +93,7 @@ static TaskHandle_t weight_test_task_handle;
 static TaskHandle_t volume_test_task_handle;
 static bool test_running = false;                                           // one test at a time, weight or volume
 // While test_running the weight task writes samples without the mutex, nothing reads them until it clears.
-static WeightTestData weight_test_data = {TestState::pending, TestMode::weight2time, 0, 0, 1, 0, 0, 0, 0, {}};
+static WeightTestData weight_test_data = {TestState::pending, TestMode::weight2time, 0, 0, 1, 0, 0, 0, 0, 0, {}};
 static VolumeTestData volume_test_data = {TestState::pending, 0, 0, 0, 0};
 
 static void set_test_running(bool running) {                                // call with test_mutex taken
@@ -142,6 +143,10 @@ public:
         }
     }
 
+    int64_t last_ready_us() const {                                         // time of the conversion next() returned
+        return _last_ready_us;
+    }
+
 private:
     TickType_t _next_wake;
     int64_t _last_ready_us;
@@ -151,6 +156,7 @@ struct WeightResult {
     TestState state;
     uint16_t stat_1;
     uint16_t stat_2;
+    uint32_t dt_ms;                                                         // weight2inc: flow start to stop, 0 otherwise
 };
 
 static int32_t to_10mg(int32_t raw, int16_t cal_div, int16_t cal_offset) {
@@ -166,7 +172,7 @@ static WeightResult run_average(AdcReader &reader, TestMode mode, size_t loops, 
         const esp_err_t err = reader.next(raw);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ADC read failed: %s", esp_err_to_name(err));
-            return {TestState::error, 0, 0};
+            return {TestState::error, 0, 0, 0};
         }
         const int32_t sample = mode == TestMode::calibrate ? raw : to_10mg(raw, cal_div, cal_offset);
         weight_test_data.samples[i] = sample;
@@ -176,9 +182,9 @@ static WeightResult run_average(AdcReader &reader, TestMode mode, size_t loops, 
     const int64_t average = sum / static_cast<int64_t>(loops);
     if (mode == TestMode::calibrate) {
         const uint32_t raw_average = static_cast<uint32_t>(static_cast<int32_t>(average));
-        return {TestState::done, static_cast<uint16_t>(raw_average & 0xFFFF), static_cast<uint16_t>(raw_average >> 16)};
+        return {TestState::done, static_cast<uint16_t>(raw_average & 0xFFFF), static_cast<uint16_t>(raw_average >> 16), 0};
     }
-    return {TestState::done, to_register(average), static_cast<uint16_t>(loops)};
+    return {TestState::done, to_register(average), static_cast<uint16_t>(loops), 0};
 }
 
 static int32_t median_at(const int32_t *samples, size_t k) {                // median of samples k-4 .. k
@@ -189,9 +195,11 @@ static int32_t median_at(const int32_t *samples, size_t k) {                // m
 }
 
 static int32_t tracked[WEIGHT_TEST_MAX_SAMPLES];                           // samples with disturbances removed
+static uint32_t sample_ms[WEIGHT_TEST_MAX_SAMPLES];                         // conversion time of each sample from the first
 
 // Sense flow, then read weight until target increment from the tare at flow start, or timeout.
-// Timeout also covers the flow sense stage. stat_1: last tracked weight, stat_2: samples from flow start to stop.
+// Timeout also covers the flow sense stage. stat_1: last tracked weight, stat_2: samples from flow start to stop,
+// dt_ms: time from flow start to stop, timed by the conversions, 0 if no flow was sensed. Flow = target / dt_ms.
 //
 // Tracked weight: flow adds at most 22 x 10 mg per sample (2222 mg/s), so a sample that differs from the last
 // accepted one by more than TRACK_NOISE_10MG + TRACK_STEP_10MG per sample since then is a disturbance (vessel
@@ -217,15 +225,21 @@ static WeightResult run_weight2inc(AdcReader &reader, uint16_t target, size_t ma
     int32_t rise_filtered = 0;                                              // f at rise start
     int32_t accepted = 0;                                                   // last sample accepted as weight
     int32_t since_accepted = 0;                                             // samples since then
+    int64_t first_us = 0;
+    uint32_t flow_start_ms = 0;
     for (size_t i = 0;; i++) {
         int32_t raw;
         const esp_err_t err = reader.next(raw);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "ADC read failed: %s", esp_err_to_name(err));
-            return {TestState::error, 0, 0};
+            return {TestState::error, 0, 0, 0};
         }
         samples[i] = to_10mg(raw, cal_div, cal_offset);
         weight_test_data.sample_count = i + 1;
+        if (i == 0) {
+            first_us = reader.last_ready_us();
+        }
+        sample_ms[i] = static_cast<uint32_t>((reader.last_ready_us() - first_us) / 1000);
 
         since_accepted++;
         if (i == 0 || std::abs(samples[i] - accepted) <= TRACK_NOISE_10MG + TRACK_STEP_10MG * since_accepted) {
@@ -253,6 +267,7 @@ static WeightResult run_weight2inc(AdcReader &reader, uint16_t target, size_t ma
                         tare = rise_baseline;
                         // median filter delays a rise by half its length, flow started that much earlier
                         cnt2inc = static_cast<uint16_t>(i - rise_start + FLOW_MEDIAN_SAMPLES / 2);
+                        flow_start_ms = sample_ms[rise_start - FLOW_MEDIAN_SAMPLES / 2];  // same start as cnt2inc
                         ESP_LOGI(TAG, "Flow sensed: sample %u, confirmed at %u, tare=%ld",
                                  static_cast<unsigned>(rise_start), static_cast<unsigned>(i), static_cast<long>(tare));
                     }
@@ -263,11 +278,12 @@ static WeightResult run_weight2inc(AdcReader &reader, uint16_t target, size_t ma
         } else {
             cnt2inc++;
         }
+        const uint32_t dt_ms = sense_flow ? sample_ms[i] - flow_start_ms : 0;
         if (sense_flow && tracked[i] > target + tare) {                     // also on the confirming sample
-            return {TestState::done, to_register(tracked[i]), cnt2inc};
+            return {TestState::done, to_register(tracked[i]), cnt2inc, dt_ms};
         }
         if (i + 1 >= max_samples) {
-            return {TestState::timeout, to_register(tracked[i]), cnt2inc};
+            return {TestState::timeout, to_register(tracked[i]), cnt2inc, dt_ms};
         }
     }
 }
@@ -286,7 +302,7 @@ static void weight_test_task(void *arg) {
         const size_t inc_max_samples =
             std::min<size_t>(weight_test_data.inc_timeout_s * SAMPLES_PER_S, WEIGHT_TEST_MAX_SAMPLES);
 
-        WeightResult result = {TestState::error, 0, 0};
+        WeightResult result = {TestState::error, 0, 0, 0};
         ESP_LOGI(TAG, "Weight test started: mode=%u, target=%u, cal_div=%d, cal_offset=%d",
                  static_cast<unsigned>(mode), target, cal_div, cal_offset);
         const int64_t started_us = esp_timer_get_time();
@@ -302,14 +318,16 @@ static void weight_test_task(void *arg) {
         } else {
             result = run_weight2inc(reader, target, inc_max_samples, cal_div, cal_offset);
         }
-        ESP_LOGI(TAG, "Weight test stopped: state=%u, stat=%u,%u, samples=%u, %" PRId64 " ms",
+        ESP_LOGI(TAG, "Weight test stopped: state=%u, stat=%u,%u, dt=%lu ms, samples=%u, %" PRId64 " ms",
                  static_cast<unsigned>(result.state), result.stat_1, result.stat_2,
+                 static_cast<unsigned long>(result.dt_ms),
                  static_cast<unsigned>(weight_test_data.sample_count),
                  (esp_timer_get_time() - started_us) / 1000);
 
         xSemaphoreTake(test_mutex, portMAX_DELAY);
         weight_test_data.stat_1 = result.stat_1;
         weight_test_data.stat_2 = result.stat_2;
+        weight_test_data.dt_ms = result.dt_ms;
         weight_test_data.test_state = result.state;
         set_test_running(false);
         xSemaphoreGive(test_mutex);
@@ -456,6 +474,7 @@ static uint8_t start_test(const regs_action &areg_act) {                    // r
     weight_test_data.cal_offset = static_cast<int16_t>(areg_act.config[5]);
     weight_test_data.stat_1 = 0;
     weight_test_data.stat_2 = 0;
+    weight_test_data.dt_ms = 0;
     weight_test_data.sample_count = 0;
     set_test_running(true);
     xTaskNotifyGive(weight_test_task_handle);
@@ -489,6 +508,8 @@ static void reg_action(regs_action &areg_act) {
             areg_act.weight_stat[1] = weight_test_data.stat_1;
             areg_act.weight_stat[2] = weight_test_data.stat_2;
             areg_act.weight_stat[3] = static_cast<uint16_t>(readable_samples());
+            areg_act.weight_stat[4] = static_cast<uint16_t>(weight_test_data.dt_ms & 0xFFFF);
+            areg_act.weight_stat[5] = static_cast<uint16_t>(weight_test_data.dt_ms >> 16);
             break;
 
         case 0x66:                                                          // pointer update, copy samples segment to samples register
